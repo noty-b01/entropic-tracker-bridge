@@ -1,0 +1,33 @@
+{
+  "manifest_version": 3,
+  "name": "Entropic Tracker Bridge",
+  "version": "0.1.1",
+  "description": "Minimal Open Source bridge: reads CARRIED item deltas from Entropia Universe's official My Items page and relays them strictly to the local parser on 127.0.0.1.",
+  "permissions": ["storage", "alarms"],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Entropic Tracker Bridge"
+  },
+  "background": {
+    "service_worker": "background.js",
+    "scripts": ["background.js"]
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://account.entropiauniverse.com/account/inventory*"
+      ],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "bridge@entropic-tracker.com",
+      "strict_min_version": "127.0",
+      "data_collection_permissions": {
+        "required": ["none"]
+      }
+    }
+  }
+}

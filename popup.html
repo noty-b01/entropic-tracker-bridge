@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Entropic Tracker Bridge</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      width: 360px;
+      margin: 0;
+      padding: 12px;
+      font-family: 'Segoe UI', sans-serif;
+      font-size: 12px;
+      background: #090d16;
+      color: #f3f4f6;
+    }
+    h3 {
+      margin: 0 0 10px 0;
+      font-size: 13px;
+      color: #e9d5ff;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .tabs {
+      display: flex;
+      gap: 6px;
+      margin-bottom: 10px;
+      border-bottom: 1px solid #1f2937;
+      padding-bottom: 8px;
+    }
+    .tabBtn {
+      flex: 1;
+      background: #111827;
+      border: 1px solid #334155;
+      border-radius: 5px;
+      color: #94a3b8;
+      padding: 5px 8px;
+      font-size: 11.5px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .tabBtn.active {
+      background: rgba(124, 58, 237, 0.22);
+      border-color: #a855f7;
+      color: #f3e8ff;
+    }
+    .pane { display: none; }
+    .pane.active { display: block; }
+
+    .status {
+      background: #111827;
+      border: 1px solid #1f2937;
+      border-radius: 6px;
+      padding: 8px;
+      margin-bottom: 10px;
+      line-height: 1.6;
+    }
+    .dot {
+      display: inline-block;
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      margin-right: 5px;
+      background: #ef4444;
+    }
+    .dot.ok { background: #22c55e; box-shadow: 0 0 6px #22c55e; }
+    .field { margin-bottom: 8px; }
+    .field label { display: block; font-size: 11px; color: #94a3b8; margin-bottom: 3px; }
+    .field input {
+      width: 100%;
+      background: #111827;
+      border: 1px solid #374151;
+      border-radius: 4px;
+      color: #f9fafb;
+      padding: 5px 7px;
+      font-size: 11.5px;
+      font-family: Consolas, monospace;
+    }
+    .row { display: flex; gap: 6px; }
+    .btn {
+      flex: 1;
+      border: none;
+      border-radius: 5px;
+      padding: 6px 8px;
+      font-size: 11.5px;
+      font-weight: 700;
+      cursor: pointer;
+      color: #fff;
+      background: #7c3aed;
+    }
+    .btn.sec { background: #1e293b; border: 1px solid #334155; }
+    .btn.sm { flex: 0 0 auto; padding: 3px 7px; font-size: 10.5px; }
+    .btn.warn { background: #b45309; border-color: #d97706; }
+    .btn:hover { filter: brightness(1.12); }
+    .hint { color: #64748b; font-size: 10.5px; margin: 2px 0 8px; line-height: 1.35; }
+    .err { color: #f87171; font-size: 11px; margin-top: 6px; }
+    .okMsg { color: #4ade80; font-size: 11px; margin-top: 6px; }
+
+    /* Live Feed styles */
+    .feedEndpoint {
+      font-family: Consolas, monospace;
+      font-size: 10px;
+      color: #86efac;
+      background: rgba(22, 163, 74, 0.12);
+      border: 1px solid rgba(34, 197, 94, 0.35);
+      border-radius: 5px;
+      padding: 4px 7px;
+      margin-bottom: 6px;
+      word-break: break-all;
+    }
+    .feedStats {
+      font-family: Consolas, monospace;
+      font-size: 10.5px;
+      color: #cbd5e1;
+      background: #111827;
+      border: 1px solid #1f2937;
+      border-radius: 5px;
+      padding: 5px 7px;
+      margin-bottom: 7px;
+      line-height: 1.5;
+    }
+    .feedToolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-bottom: 6px;
+      font-size: 10.5px;
+      color: #cbd5e1;
+    }
+    .feedFilters {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+    }
+    .feedFilters label {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      cursor: pointer;
+    }
+    .feedActions { display: flex; gap: 4px; }
+    #feedList {
+      height: 215px;
+      overflow-y: auto;
+      background: #060912;
+      border: 1px solid #1e293b;
+      border-radius: 6px;
+      padding: 5px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .feedEmpty {
+      color: #64748b;
+      font-size: 11px;
+      text-align: center;
+      margin: auto 0;
+      padding: 16px 6px;
+    }
+    .logItem {
+      background: #0f172a;
+      border: 1px solid #1e293b;
+      border-radius: 5px;
+      padding: 4px 6px;
+      font-family: Consolas, monospace;
+      font-size: 10px;
+    }
+    .logHead {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      margin-bottom: 3px;
+      color: #94a3b8;
+    }
+    .dirBadge {
+      padding: 0 4px;
+      border-radius: 3px;
+      font-weight: 700;
+      font-size: 9px;
+    }
+    .dirBadge.tx {
+      background: rgba(56, 189, 248, 0.18);
+      color: #38bdf8;
+      border: 1px solid rgba(56, 189, 248, 0.45);
+    }
+    .dirBadge.rx {
+      background: rgba(245, 158, 11, 0.18);
+      color: #fbbf24;
+      border: 1px solid rgba(245, 158, 11, 0.45);
+    }
+    .logType { color: #e2e8f0; font-weight: 700; }
+    .logMeta { margin-left: auto; color: #64748b; font-size: 9.5px; }
+    .copyBtn {
+      background: #1e293b;
+      color: #cbd5e1;
+      border: 1px solid #334155;
+      border-radius: 3px;
+      font-size: 9px;
+      padding: 1px 4px;
+      cursor: pointer;
+    }
+    .copyBtn:hover { border-color: #38bdf8; color: #fff; }
+    .logPayload {
+      color: #cbd5e1;
+      white-space: pre-wrap;
+      word-break: break-all;
+      max-height: 68px;
+      overflow-y: auto;
+      line-height: 1.3;
+    }
+  </style>
+</head>
+<body>
+  <h3>
+    <span>🔺 ENTROPIC BRIDGE</span>
+    <span style="font-size:10px; color:#94a3b8;">v0.1.1</span>
+  </h3>
+
+  <div class="tabs">
+    <button class="tabBtn active" id="tabStatus">⚙ Status</button>
+    <button class="tabBtn" id="tabFeed">📡 Live Feed</button>
+  </div>
+
+  <!-- Status Pane -->
+  <div class="pane active" id="paneStatus">
+    <div class="status">
+      <div><span id="dotWs" class="dot"></span>Local Parser: <strong id="lblWs">disconnected</strong></div>
+      <div><span id="dotTab" class="dot"></span>My Items Tab: <strong id="lblTab">not detected</strong></div>
+      <div id="lblSnap" style="color:#94a3b8; font-size:11px; margin-top:4px;">No scan performed yet</div>
+    </div>
+
+    <div class="field">
+      <label for="inpToken">Local WS Token (copied from Entropic Parser)</label>
+      <input id="inpToken" placeholder="Paste your local token here" autocomplete="off" spellcheck="false" />
+    </div>
+
+    <div class="field">
+      <label for="inpPort">Local WS Port (127.0.0.1)</label>
+      <input id="inpPort" type="number" min="1" max="65535" value="47391" />
+    </div>
+
+    <div class="hint">
+      Auto-scan is controlled by the Tracker based on live combat activity (0 requests/hour when idle).
+    </div>
+
+    <div class="row">
+      <button class="btn" id="btnSave">Connect</button>
+      <button class="btn sec" id="btnScan">Scan Now</button>
+    </div>
+    <div id="msg"></div>
+  </div>
+
+  <!-- Live Feed Pane -->
+  <div class="pane" id="paneFeed">
+    <div class="feedEndpoint" id="feedEndpoint">
+      ws://127.0.0.1:47391/ws?role=bridge&amp;token=[REDACTED] · RAM only
+    </div>
+    <div class="feedStats">
+      <div id="statFrames">TX: 0 (0 B) · RX: 0 (0 B)</div>
+      <div id="statFilter">Filtered locally: 0 non-CARRIED rows · 0 internal transfers</div>
+    </div>
+    <div class="feedToolbar">
+      <div class="feedFilters">
+        <label title="Hide 20s keepalive heartbeats">
+          <input type="checkbox" id="chkHidePong" checked /> Hide pong
+        </label>
+        <label title="Show only outbound frames sent to Parser">
+          <input type="checkbox" id="chkTxOnly" /> TX only
+        </label>
+      </div>
+      <div class="feedActions">
+        <button class="btn sec sm" id="btnPause">Pause</button>
+        <button class="btn sec sm" id="btnClear">Clear</button>
+      </div>
+    </div>
+    <div id="feedList">
+      <div class="feedEmpty">No local WebSocket frames yet.</div>
+    </div>
+    <div class="hint" style="margin:6px 0 0;">
+      Cross-check 1:1 against Entropic Parser → Feed or Extension DevTools → Network → WS.
+    </div>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>
