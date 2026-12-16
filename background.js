@@ -1,10 +1,11 @@
-// Entropic Tracker Bridge v0.1.1 — Open Source Background Service Worker
+// Entropic Tracker Bridge v0.1.2 - Open Source Background Service Worker
 //
 // Architecture:
 //   - Pure localhost I/O relay: connects strictly to ws://127.0.0.1:<port>/ws
 //     using the user's local WebSocket token from Entropic Parser.
 //   - Zero blind background polling: inventory refreshes are only triggered
 //     on-demand by the Tracker during active hunts or via manual popup scan.
+//   - Privacy-first diff-only + minimal watchedCarried whitelist (ammo & declared gear only).
 //   - In-memory audit log (chrome.storage.session): keeps the last 60 raw WS
 //     frames strictly in RAM (never written to disk, cleared on browser exit).
 
@@ -13,12 +14,23 @@ const DEFAULT_CFG = {
   token: ''
 };
 
+const DEFAULT_WATCH_ITEMS = [
+  'Universal Ammo',
+  'Weapon Cells',
+  'BLP Pack',
+  'Synthetic Mind Essence',
+  'Mind Essence',
+  'Light Mind Essence'
+];
+
 const AUDIT_STORAGE_KEY = 'wsAuditState';
 const MAX_AUDIT_LOGS = 60;
 const MAX_AUDIT_PAYLOAD_CHARS = 4096;
+const MAX_WATCH_ITEMS = 64;
 const textEncoder = new TextEncoder();
 
 let cfg = { ...DEFAULT_CFG };
+let watchItems = [...DEFAULT_WATCH_ITEMS];
 let ws = null;
 let wsConnected = false;
 let reconnectTimer = null;
@@ -29,6 +41,24 @@ let lastSnapshotMeta = null;
 let lastError = '';
 
 let auditQueue = Promise.resolve();
+
+function sanitizeWatchItems(rawList) {
+  const out = [];
+  const seen = new Set();
+  const add = (val) => {
+    const s = String(val || '').trim();
+    if (!s) return;
+    const low = s.toLowerCase();
+    if (seen.has(low) || out.length >= MAX_WATCH_ITEMS) return;
+    seen.add(low);
+    out.push(s);
+  };
+  for (const d of DEFAULT_WATCH_ITEMS) add(d);
+  if (Array.isArray(rawList)) {
+    for (const it of rawList) add(it);
+  }
+  return out;
+}
 
 function emptyAuditState() {
   return {
@@ -141,11 +171,7 @@ async function loadConfig() {
 }
 
 async function ensureAlarms(forceRecreate = false) {
-  // Permanently clear legacy blind polling alarm if present.
   await chrome.alarms.clear('autopoll');
-
-  // Lightweight 1-minute keepalive alarm ensures the MV3 service worker
-  // reconnects promptly if the local parser starts after the browser.
   const existingKeep = await chrome.alarms.get('keepalive');
   if (forceRecreate || !existingKeep) {
     await chrome.alarms.clear('keepalive');
@@ -164,6 +190,20 @@ function sendWS(type, payload, reqId) {
     return true;
   } catch {
     return false;
+  }
+}
+
+function pushWatchItemsToTabs(resync = true) {
+  for (const port of Array.from(tabPorts)) {
+    try {
+      port.postMessage({
+        type: 'SET_WATCH_ITEMS',
+        items: watchItems,
+        resync: Boolean(resync)
+      });
+    } catch {
+      tabPorts.delete(port);
+    }
   }
 }
 
@@ -202,7 +242,6 @@ function connectWS() {
     return;
   }
 
-  // Strictly bound to loopback (127.0.0.1); never contacts remote servers.
   const url = `ws://127.0.0.1:${cfg.port}/ws?role=bridge&token=${encodeURIComponent(cfg.token)}`;
   let sock;
   try {
@@ -219,7 +258,6 @@ function connectWS() {
     wsConnected = true;
     lastError = '';
     if (heartbeatTimer) clearInterval(heartbeatTimer);
-    // 20s heartbeat keeps the MV3 service worker active while connected.
     heartbeatTimer = setInterval(() => {
       sendWS('bridge_pong', { ts: Date.now(), tabOpen: tabPorts.size > 0 });
     }, 20000);
@@ -235,7 +273,14 @@ function connectWS() {
 
     if (msg.type === 'bridge_command') {
       const cmd = msg.payload?.cmd;
-      if (cmd === 'refresh') {
+      if (Array.isArray(msg.payload?.watchItems)) {
+        watchItems = sanitizeWatchItems(msg.payload.watchItems);
+      }
+
+      if (cmd === 'set_watch_items') {
+        watchItems = sanitizeWatchItems(msg.payload?.items);
+        pushWatchItemsToTabs(msg.payload?.resync !== false);
+      } else if (cmd === 'refresh') {
         requestScrape({ forceFetch: true, baselineOnly: Boolean(msg.payload?.baselineOnly) }, msg.reqId);
       } else if (cmd === 'sync_baseline') {
         requestScrape({ forceFetch: Boolean(msg.payload?.forceFetch), baselineOnly: true }, msg.reqId);
@@ -262,7 +307,6 @@ function connectWS() {
   };
 }
 
-// Dispatches a scrape request to an active My Items tab, pruning any stale ports.
 function requestScrape(opts, reqId) {
   for (const port of Array.from(tabPorts)) {
     try {
@@ -270,6 +314,7 @@ function requestScrape(opts, reqId) {
         type: 'SCRAPE_NOW',
         forceFetch: Boolean(opts?.forceFetch),
         baselineOnly: Boolean(opts?.baselineOnly),
+        watchItems,
         reqId: reqId || ''
       });
       return true;
@@ -292,18 +337,27 @@ chrome.runtime.onConnect.addListener((port) => {
   if (port.name !== 'my-items-tab') return;
   tabPorts.add(port);
 
+  try {
+    port.postMessage({
+      type: 'SET_WATCH_ITEMS',
+      items: watchItems,
+      resync: false
+    });
+  } catch { /* ignore */ }
+
   port.onMessage.addListener((msg) => {
     if (!msg) return;
     if (msg.type === 'INVENTORY_SNAPSHOT') {
       lastError = '';
-      lastSnapshotMeta = {
-        ts: msg.payload.ts,
-        carriedCount: msg.payload.carriedCount ?? 0,
-        deltaCount: Array.isArray(msg.payload.deltas) ? msg.payload.deltas.length : 0,
-        baseline: Boolean(msg.payload.baseline)
-      };
-      // auditMeta stays strictly inside local RAM stats and is never sent over WS.
-      recordFilterStats(msg.auditMeta);
+      if (!msg.payload?.watchedOnly) {
+        lastSnapshotMeta = {
+          ts: msg.payload.ts,
+          carriedCount: msg.payload.carriedCount ?? 0,
+          deltaCount: Array.isArray(msg.payload.deltas) ? msg.payload.deltas.length : 0,
+          baseline: Boolean(msg.payload.baseline)
+        };
+        recordFilterStats(msg.auditMeta);
+      }
       sendWS('inventory_snapshot', msg.payload, msg.reqId);
     } else if (msg.type === 'INVENTORY_ERROR') {
       lastError = msg.payload?.message || 'Inventory read error.';

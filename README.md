@@ -4,6 +4,12 @@
 
 ---
 
+### Autonomy Watchlist (`v0.1.2`)
+To power real-time weapon, heal, extender, implant, and ammo autonomy without ever reading or transmitting your full inventory:
+- The Bridge only reports exact `CARRIED` rows (`name`, `qty`, `ttValue`) matching a strict local whitelist (`watchedCarried`): the 6 standard ammo types (`Universal Ammo`, `Weapon Cells`, `BLP Pack`, `Synthetic Mind Essence`, `Mind Essence`, `Light Mind Essence`) plus the exact names of the weapons, amps, extenders, and Mindforce implant you declared in the Tracker.
+- All other inventory items, Storage/Auction/Estate/Shop containers, avatar names, and total account values remain strictly ignored and never leave the browser tab.
+- All communication stays strictly bound to `ws://127.0.0.1`.
+
 ## English
 
 Minimal Open Source Manifest V3 browser extension for **[Entropic Tracker](https://entropic-tracker.com)** (Entropia Universe).

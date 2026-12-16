@@ -1,17 +1,38 @@
-// Entropic Tracker Bridge v0.1.1 — Open Source Content Script
+// Entropic Tracker Bridge v0.1.2 - Open Source Content Script
 //
 // Privacy & security design:
 //   - Runs exclusively on https://account.entropiauniverse.com/account/inventory*.
-//   - Reads ONLY the inventory table DOM to compute non-zero CARRIED TT deltas.
+//   - Reads ONLY the inventory table DOM to compute non-zero CARRIED TT deltas,
+//     plus exact CARRIED rows strictly matching the user's autonomy watchlist
+//     (ammo types + declared weapons/amps/extenders/implant).
 //   - Never reads or transmits avatar names, account details, total account
 //     value, or Storage/Auction/Estate/Shop-only movements.
-//   - Internal transfers between CARRIED and Storage/Auction/Estate/Shop cancel
-//     out automatically because total TT across all containers is unchanged.
 
 (() => {
+  const DEFAULT_WATCH_ITEMS = [
+    'Universal Ammo',
+    'Weapon Cells',
+    'BLP Pack',
+    'Synthetic Mind Essence',
+    'Mind Essence',
+    'Light Mind Essence'
+  ];
+
   let port = null;
   let scraping = false;
   let prevState = null; // { total: Map<name, number>, carried: Map<name, number>, carriedCount: number, excludedRowCount: number }
+  let watchSet = new Set(DEFAULT_WATCH_ITEMS.map((s) => s.toLowerCase()));
+
+  function setWatchItems(list) {
+    const next = new Set(DEFAULT_WATCH_ITEMS.map((s) => s.toLowerCase()));
+    if (Array.isArray(list)) {
+      for (const it of list) {
+        const low = String(it || '').trim().toLowerCase();
+        if (low) next.add(low);
+      }
+    }
+    watchSet = next;
+  }
 
   function isExtensionAlive() {
     return Boolean(typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.id);
@@ -21,7 +42,7 @@
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
-  // Parses PED values across both US (1,234.56) and EU (1 234,56) formats.
+  // Parses PED values and quantities across both US (1,234.56) and EU (1 234,56) formats.
   function parseNumber(text) {
     let clean = String(text || '')
       .replace(/PED/gi, '')
@@ -40,7 +61,6 @@
     return Number.isFinite(n) ? n : 0;
   }
 
-  // Excludes non-CARRIED containers from delta tracking.
   function isExcludedContainer(containerText) {
     const up = String(containerText || '').trim().toUpperCase();
     return (
@@ -51,8 +71,6 @@
     );
   }
 
-  // Locates MindArk's inventory table by header keywords, falling back to the
-  // largest 4+ column table in the document.
   function findItemsTable(doc) {
     const tables = Array.from(doc.querySelectorAll('table'));
     for (const t of tables) {
@@ -96,8 +114,6 @@
     );
   }
 
-  // Clicks MindArk's native "Refresh" button and waits for the SPA table to
-  // finish updating before scraping the new state.
   async function triggerNativeRefresh() {
     const btn = findNativeRefreshButton();
     if (!btn) return false;
@@ -146,7 +162,6 @@
     return true;
   }
 
-  // Waits until the SPA renders at least one inventory row.
   async function waitForTableHydration(timeoutMs = 8000) {
     const start = Date.now();
     while (Date.now() - start < timeoutMs) {
@@ -159,8 +174,6 @@
     return false;
   }
 
-  // Extracts aggregated TT maps for total and CARRIED items from the DOM.
-  // Never persists or returns raw inventory lists; maps stay strictly in memory.
   function readMapsFromDoc(doc) {
     const title = (doc.title || '').trim();
 
@@ -197,12 +210,14 @@
 
     const headerCells = Array.from(table.querySelectorAll('thead th, tr:first-child th'));
     let idxName = 0;
+    let idxQty = 1;
     let idxVal = 2;
     let idxCont = 3;
     if (headerCells.length >= 4) {
       headerCells.forEach((th, i) => {
         const h = th.textContent.trim().toLowerCase();
         if (h.includes('name') || h.includes('item')) idxName = i;
+        else if (h.includes('quant') || h.includes('qty') || h.includes('count')) idxQty = i;
         else if (h.includes('val') || h.includes('ped')) idxVal = i;
         else if (h.includes('cont') || h.includes('loc')) idxCont = i;
       });
@@ -213,6 +228,7 @@
 
     const total = new Map();
     const carried = new Map();
+    const watchedCarried = [];
     let carriedCount = 0;
     let excludedRowCount = 0;
 
@@ -232,14 +248,22 @@
       } else {
         carried.set(name, (carried.get(name) || 0) + value);
         carriedCount += 1;
+        if (watchSet.has(name.toLowerCase())) {
+          watchedCarried.push({
+            name,
+            qty: Math.max(0, Math.round(parseNumber(cells[idxQty]?.textContent))),
+            ttValue: Number(value.toFixed(4))
+          });
+        }
       }
     }
 
-    return { state: { total, carried, carriedCount, excludedRowCount } };
+    return {
+      state: { total, carried, carriedCount, excludedRowCount },
+      watchedCarried
+    };
   }
 
-  // Computes non-zero CARRIED TT deltas while canceling pure storage activity
-  // and internal transfers between CARRIED and Storage/Auction/Estate/Shop.
   function computeCarriedDeltas(prev, next) {
     const names = new Set([...prev.carried.keys(), ...next.carried.keys()]);
     const deltas = [];
@@ -247,11 +271,11 @@
 
     for (const name of names) {
       const carriedDiff = Number(((next.carried.get(name) || 0) - (prev.carried.get(name) || 0)).toFixed(4));
-      if (Math.abs(carriedDiff) < 0.0001) continue; // Storage/Auction-only change -> ignored
+      if (Math.abs(carriedDiff) < 0.0001) continue;
 
       const totalDiff = Number(((next.total.get(name) || 0) - (prev.total.get(name) || 0)).toFixed(4));
       if (Math.abs(totalDiff) < 0.0001) {
-        canceledTransfers += 1; // Internal transfer CARRIED <-> Storage -> ignored
+        canceledTransfers += 1;
         continue;
       }
 
@@ -261,10 +285,34 @@
     return { deltas, canceledTransfers };
   }
 
-  async function scrapeAndSend(forceRefresh, baselineOnly, reqId) {
+  // Lightweight local DOM read when watchlist updates (zero network request, never alters prevState).
+  function sendWatchedOnly() {
+    if (!port || scraping || !isExtensionAlive()) return;
+    const res = readMapsFromDoc(document);
+    if (res.error) return;
+    port?.postMessage({
+      type: 'INVENTORY_SNAPSHOT',
+      reqId: '',
+      payload: {
+        ts: Date.now(),
+        mode: 'delta',
+        baseline: false,
+        watchedOnly: true,
+        carriedCount: res.state.carriedCount,
+        deltas: [],
+        watchedCarried: res.watchedCarried
+      }
+    });
+  }
+
+  async function scrapeAndSend(forceRefresh, baselineOnly, reqId, nextWatchItems) {
     if (!port || scraping || !isExtensionAlive()) return;
     scraping = true;
     try {
+      if (Array.isArray(nextWatchItems)) {
+        setWatchItems(nextWatchItems);
+      }
+
       await waitForTableHydration(forceRefresh ? 3000 : 8000);
 
       if (forceRefresh) {
@@ -300,7 +348,8 @@
           mode: 'delta',
           baseline: isBaseline,
           carriedCount: nextState.carriedCount,
-          deltas: computed.deltas
+          deltas: computed.deltas,
+          watchedCarried: res.watchedCarried
         }
       });
     } catch {
@@ -321,8 +370,17 @@
     }
 
     port.onMessage.addListener((msg) => {
-      if (msg && msg.type === 'SCRAPE_NOW') {
-        void scrapeAndSend(Boolean(msg.forceFetch), Boolean(msg.baselineOnly), msg.reqId || '');
+      if (!msg) return;
+      if (msg.type === 'SET_WATCH_ITEMS') {
+        setWatchItems(msg.items);
+        if (msg.resync && prevState) sendWatchedOnly();
+      } else if (msg.type === 'SCRAPE_NOW') {
+        void scrapeAndSend(
+          Boolean(msg.forceFetch),
+          Boolean(msg.baselineOnly),
+          msg.reqId || '',
+          msg.watchItems
+        );
       }
     });
 
@@ -331,8 +389,7 @@
       if (isExtensionAlive()) setTimeout(connectPort, 1500);
     });
 
-    // Silently lock the initial CARRIED baseline when the tab opens.
-    void scrapeAndSend(false, true, '');
+    void scrapeAndSend(false, true, '', null);
   }
 
   connectPort();
