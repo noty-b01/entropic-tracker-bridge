@@ -38,8 +38,12 @@ function buildTarget(target, manifestObj) {
     copyRuntimeFiles(root, tmp);
     fs.writeFileSync(path.join(tmp, 'manifest.json'), JSON.stringify(manifestObj, null, 2) + '\n', 'utf8');
     if (fs.existsSync(outZip)) fs.unlinkSync(outZip);
-    execFileSync('zip', ['-rq', outZip, '.'], { cwd: tmp });
-    console.log(`[OK] ${outZip}`);
+    if (process.platform === 'win32') {
+      const entries = fs.readdirSync(tmp);
+      execFileSync('tar', ['-a', '-cf', outZip, ...entries], { cwd: tmp });
+    } else {
+      execFileSync('zip', ['-rq', outZip, '.'], { cwd: tmp });
+    }    console.log(`[OK] ${outZip}`);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
