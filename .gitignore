@@ -2,4 +2,5 @@
 *.zip
 *.xpi
 SHA256SUMS.txt
+dist/
 "@ | Set-Content -Encoding ascii .gitignore
