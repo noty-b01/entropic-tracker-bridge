@@ -1,7 +1,9 @@
-// Entropic Tracker Bridge v0.1.2 - Open Source Content Script
+// Entropic Tracker Bridge v0.1.4 - Open Source Content Script
 //
 // Privacy & security design:
 //   - Runs exclusively on https://account.entropiauniverse.com/account/inventory*.
+//   - Idempotent injection: safe to re-inject via chrome.scripting.executeScript
+//     without duplicating listeners or resetting an active hunt's prevState.
 //   - Reads ONLY the inventory table DOM to compute non-zero CARRIED TT deltas,
 //     plus exact CARRIED rows strictly matching the user's autonomy watchlist
 //     (ammo types + declared weapons/amps/extenders/implant).
@@ -9,6 +11,11 @@
 //     value, or Storage/Auction/Estate/Shop-only movements.
 
 (() => {
+  if (window.__etBridgeController) {
+    window.__etBridgeController.reconnectNow();
+    return;
+  }
+
   const DEFAULT_WATCH_ITEMS = [
     'Universal Ammo',
     'Weapon Cells',
@@ -19,9 +26,14 @@
   ];
 
   let port = null;
+  let reconnectTimer = null;
   let scraping = false;
   let prevState = null; // { total: Map<name, number>, carried: Map<name, number>, carriedCount: number, excludedRowCount: number }
   let watchSet = new Set(DEFAULT_WATCH_ITEMS.map((s) => s.toLowerCase()));
+
+  function isInventoryPath() {
+    return /^\/account\/inventory(?:\/|$)/i.test(window.location.pathname || '');
+  }
 
   function setWatchItems(list) {
     const next = new Set(DEFAULT_WATCH_ITEMS.map((s) => s.toLowerCase()));
@@ -69,6 +81,24 @@
       up.startsWith('ESTATE') ||
       up.startsWith('SHOP')
     );
+  }
+
+  function extractAttachedParent(cell) {
+    if (!cell) return '';
+    const raw = (typeof cell.innerText === 'string' && cell.innerText.trim()
+      ? cell.innerText
+      : (cell.textContent || '')).trim();
+    if (!raw) return '';
+    const lines = raw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    if (lines.length >= 2) {
+      const rest = lines.slice(1).join(' ').trim();
+      if (rest && !/^carried$/i.test(rest)) return rest;
+    }
+    const stripped = raw.replace(/^CARRIED[\s:\u203a>\-/]*/i, '').trim();
+    if (stripped && stripped.toLowerCase() !== raw.toLowerCase() && !/^carried$/i.test(stripped)) {
+      return stripped;
+    }
+    return '';
   }
 
   function findItemsTable(doc) {
@@ -140,19 +170,28 @@
       const start = Date.now();
       let sawBusy = isButtonBusy(btn);
 
-      while (Date.now() - start < 6000) {
+      while (Date.now() - start < 8000) {
         await sleep(250);
         const busy = isButtonBusy(btn);
-        if (busy) sawBusy = true;
+        if (busy) {
+          sawBusy = true;
+          continue;
+        }
 
-        if (sawBusy && !busy && Date.now() - start >= 600) {
-          await sleep(350);
+        // Bouton relache apres chargement : attendre la stabilisation du DOM
+        if (sawBusy && Date.now() - start >= 600) {
+          if (!mutated || Date.now() - lastMutationAt >= 450) {
+            await sleep(250);
+            break;
+          }
+          continue;
+        }
+
+        // Pas de statut busy detecte : attendre 500ms de calme apres la derniere mutation
+        if (mutated && Date.now() - lastMutationAt >= 500) {
           break;
         }
-        if (mutated && Date.now() - lastMutationAt >= 400) {
-          break;
-        }
-        if (!sawBusy && !mutated && Date.now() - start >= 2000) {
+        if (!sawBusy && !mutated && Date.now() - start >= 2200) {
           break;
         }
       }
@@ -249,11 +288,14 @@
         carried.set(name, (carried.get(name) || 0) + value);
         carriedCount += 1;
         if (watchSet.has(name.toLowerCase())) {
-          watchedCarried.push({
+          const entry = {
             name,
             qty: Math.max(0, Math.round(parseNumber(cells[idxQty]?.textContent))),
             ttValue: Number(value.toFixed(4))
-          });
+          };
+          const parent = extractAttachedParent(cells[idxCont]);
+          if (parent) entry.parent = parent;
+          watchedCarried.push(entry);
         }
       }
     }
@@ -287,26 +329,28 @@
 
   // Lightweight local DOM read when watchlist updates (zero network request, never alters prevState).
   function sendWatchedOnly() {
-    if (!port || scraping || !isExtensionAlive()) return;
+    if (!port || scraping || !isExtensionAlive() || !isInventoryPath()) return;
     const res = readMapsFromDoc(document);
     if (res.error) return;
-    port?.postMessage({
-      type: 'INVENTORY_SNAPSHOT',
-      reqId: '',
-      payload: {
-        ts: Date.now(),
-        mode: 'delta',
-        baseline: false,
-        watchedOnly: true,
-        carriedCount: res.state.carriedCount,
-        deltas: [],
-        watchedCarried: res.watchedCarried
-      }
-    });
+    try {
+      port?.postMessage({
+        type: 'INVENTORY_SNAPSHOT',
+        reqId: '',
+        payload: {
+          ts: Date.now(),
+          mode: 'delta',
+          baseline: false,
+          watchedOnly: true,
+          carriedCount: res.state.carriedCount,
+          deltas: [],
+          watchedCarried: res.watchedCarried
+        }
+      });
+    } catch { /* ignore transient disconnect */ }
   }
 
   async function scrapeAndSend(forceRefresh, baselineOnly, reqId, nextWatchItems) {
-    if (!port || scraping || !isExtensionAlive()) return;
+    if (!port || scraping || !isExtensionAlive() || !isInventoryPath()) return;
     scraping = true;
     try {
       if (Array.isArray(nextWatchItems)) {
@@ -319,7 +363,17 @@
         await triggerNativeRefresh();
       }
 
-      const res = readMapsFromDoc(document);
+      let res = readMapsFromDoc(document);
+      if (
+        !res.error &&
+        prevState &&
+        prevState.carriedCount >= 10 &&
+        res.state.carriedCount < Math.floor(prevState.carriedCount * 0.5)
+      ) {
+        await sleep(700);
+        const retry = readMapsFromDoc(document);
+        if (!retry.error) res = retry;
+      }
       if (res.error) {
         port?.postMessage({
           type: 'INVENTORY_ERROR',
@@ -359,18 +413,37 @@
     }
   }
 
-  function connectPort() {
-    if (!isExtensionAlive()) return;
+  function schedulePortReconnect(delayMs = 1500) {
+    if (reconnectTimer || !isExtensionAlive()) return;
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      connectPort();
+    }, delayMs);
+  }
 
-    try {
-      port = chrome.runtime.connect({ name: 'my-items-tab' });
-    } catch {
-      if (isExtensionAlive()) setTimeout(connectPort, 2000);
-      return;
+  function connectPort() {
+    if (!isExtensionAlive() || !isInventoryPath()) return;
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
     }
 
-    port.onMessage.addListener((msg) => {
-      if (!msg) return;
+    if (port) {
+      try { port.disconnect(); } catch { /* ignore */ }
+      port = null;
+    }
+
+    let nextPort;
+    try {
+      nextPort = chrome.runtime.connect({ name: 'my-items-tab' });
+    } catch {
+      schedulePortReconnect(2000);
+      return;
+    }
+    port = nextPort;
+
+    nextPort.onMessage.addListener((msg) => {
+      if (!msg || nextPort !== port) return;
       if (msg.type === 'SET_WATCH_ITEMS') {
         setWatchItems(msg.items);
         if (msg.resync && prevState) sendWatchedOnly();
@@ -384,13 +457,26 @@
       }
     });
 
-    port.onDisconnect.addListener(() => {
+    nextPort.onDisconnect.addListener(() => {
+      if (nextPort !== port) return;
       port = null;
-      if (isExtensionAlive()) setTimeout(connectPort, 1500);
+      schedulePortReconnect(1500);
     });
 
-    void scrapeAndSend(false, true, '', null);
+    // Only lock initial baseline when no prevState exists yet.
+    // On MV3 Service Worker restart/reconnect mid-hunt, preserve prevState intact.
+    if (!prevState) {
+      void scrapeAndSend(false, true, '', null);
+    }
   }
+
+  window.__etBridgeController = {
+    reconnectNow() {
+      if (!isExtensionAlive() || !isInventoryPath()) return;
+      if (port && scraping) return;
+      connectPort();
+    }
+  };
 
   connectPort();
 })();

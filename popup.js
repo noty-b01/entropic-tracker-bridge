@@ -1,4 +1,4 @@
-// Entropic Tracker Bridge v0.1.1 — Popup Controller (Status + RAM Live Feed)
+// Entropic Tracker Bridge v0.1.4 - Popup Controller (Status + RAM Live Feed)
 
 const AUDIT_STORAGE_KEY = 'wsAuditState';
 
@@ -230,14 +230,26 @@ el.btnSave.addEventListener('click', () => {
   };
   chrome.runtime.sendMessage({ type: 'SAVE_CONFIG', payload }, () => {
     if (chrome.runtime.lastError) return;
-    setTimeout(() => refreshStatus(false), 400);
+    setTimeout(() => refreshStatus(false), 450);
   });
 });
 
 el.btnScan.addEventListener('click', () => {
-  chrome.runtime.sendMessage({ type: 'FORCE_SCAN' }, () => {
+  el.btnScan.disabled = true;
+  el.btnScan.textContent = 'Scanning...';
+  chrome.runtime.sendMessage({ type: 'FORCE_SCAN' }, (res) => {
+    el.btnScan.disabled = false;
+    el.btnScan.textContent = 'Scan Now';
     if (chrome.runtime.lastError) return;
+    if (res && res.reloaded) {
+      el.msg.className = 'okMsg';
+      el.msg.textContent = 'Reloaded My Items tab and locking baseline...';
+      setTimeout(() => refreshStatus(false), 1200);
+      setTimeout(() => refreshStatus(false), 3000);
+      return;
+    }
     setTimeout(() => refreshStatus(false), 900);
+    setTimeout(() => refreshStatus(false), 2200);
   });
 });
 

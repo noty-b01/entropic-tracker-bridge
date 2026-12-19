@@ -1,13 +1,20 @@
-// Entropic Tracker Bridge v0.1.2 - Open Source Background Service Worker
+// Entropic Tracker Bridge v0.1.4 - Open Source Background Service Worker
 //
 // Architecture:
 //   - Pure localhost I/O relay: connects strictly to ws://127.0.0.1:<port>/ws
 //     using the user's local WebSocket token from Entropic Parser.
+//   - Strict URL scope: only accesses tabs matching
+//     https://account.entropiauniverse.com/account/inventory* (never login/account/deposit).
 //   - Zero blind background polling: inventory refreshes are only triggered
 //     on-demand by the Tracker during active hunts or via manual popup scan.
+//   - Anti-throttle & auto-attach: keeps the My Items tab non-discardable and
+//     auto-injects content.js on already-open tabs or SPA navigation.
 //   - Privacy-first diff-only + minimal watchedCarried whitelist (ammo & declared gear only).
 //   - In-memory audit log (chrome.storage.session): keeps the last 60 raw WS
 //     frames strictly in RAM (never written to disk, cleared on browser exit).
+
+const INVENTORY_URL_PATTERN = 'https://account.entropiauniverse.com/account/inventory*';
+const INVENTORY_URL_REGEX = /^https:\/\/account\.entropiauniverse\.com\/account\/inventory(?:[/?#]|$)/i;
 
 const DEFAULT_CFG = {
   port: 47391,
@@ -37,6 +44,8 @@ let reconnectTimer = null;
 let heartbeatTimer = null;
 
 const tabPorts = new Set();
+const portWaiters = new Set();
+let attachInFlight = null;
 let lastSnapshotMeta = null;
 let lastError = '';
 
@@ -173,10 +182,131 @@ async function loadConfig() {
 async function ensureAlarms(forceRecreate = false) {
   await chrome.alarms.clear('autopoll');
   const existingKeep = await chrome.alarms.get('keepalive');
-  if (forceRecreate || !existingKeep) {
+  if (forceRecreate || !existingKeep || existingKeep.periodInMinutes !== 0.5) {
     await chrome.alarms.clear('keepalive');
-    chrome.alarms.create('keepalive', { periodInMinutes: 1 });
+    chrome.alarms.create('keepalive', { periodInMinutes: 0.5 });
   }
+}
+
+function notifyPortWaiters() {
+  if (tabPorts.size === 0 || portWaiters.size === 0) return;
+  for (const resolve of Array.from(portWaiters)) {
+    portWaiters.delete(resolve);
+    resolve(true);
+  }
+}
+
+function waitForPort(timeoutMs = 1500) {
+  if (tabPorts.size > 0) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const onDone = (ok) => {
+      clearTimeout(timer);
+      portWaiters.delete(onDone);
+      resolve(ok);
+    };
+    const timer = setTimeout(() => onDone(tabPorts.size > 0), timeoutMs);
+    portWaiters.add(onDone);
+  });
+}
+
+function hasPortForTab(tabId) {
+  if (!tabId) return false;
+  for (const port of tabPorts) {
+    if (port.sender?.tab?.id === tabId) return true;
+  }
+  return false;
+}
+
+async function protectInventoryTab(tabId) {
+  if (!tabId || !chrome.tabs || !chrome.tabs.update) return;
+  try {
+    // Prevents Chrome/Edge Memory Saver from discarding the My Items tab in background.
+    // Ignored cleanly on Firefox where autoDiscardable is not supported.
+    await chrome.tabs.update(tabId, { autoDiscardable: false });
+  } catch { /* ignore unsupported property or transient tab errors */ }
+}
+
+async function findInventoryTabs() {
+  if (!chrome.tabs || !chrome.tabs.query) return [];
+  try {
+    const tabs = await chrome.tabs.query({ url: INVENTORY_URL_PATTERN });
+    return Array.isArray(tabs) ? tabs.filter((t) => Boolean(t && t.id)) : [];
+  } catch {
+    return [];
+  }
+}
+
+async function injectContentScript(tabId) {
+  if (!tabId || !chrome.scripting || !chrome.scripting.executeScript) return false;
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      files: ['content.js']
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function ensureInventoryTabConnected(opts = {}) {
+  const allowHardReload = Boolean(opts.allowHardReload);
+
+  if (tabPorts.size > 0) {
+    for (const port of tabPorts) {
+      if (port.sender?.tab?.id) void protectInventoryTab(port.sender.tab.id);
+    }
+    return { connected: true, reloaded: false, noTab: false };
+  }
+
+  if (attachInFlight && !allowHardReload) {
+    return attachInFlight;
+  }
+
+  const run = (async () => {
+    const tabs = await findInventoryTabs();
+    if (tabs.length === 0) {
+      return { connected: false, reloaded: false, noTab: true };
+    }
+
+    for (const t of tabs) {
+      void protectInventoryTab(t.id);
+    }
+
+    const target =
+      tabs.find((t) => t.active && !t.discarded) ||
+      tabs.find((t) => !t.discarded) ||
+      tabs[0];
+
+    // Step 1: Non-invasive injection (zero reload, safe even if tab was already open)
+    if (!target.discarded) {
+      await injectContentScript(target.id);
+      if (await waitForPort(1500)) {
+        lastError = '';
+        return { connected: true, reloaded: false, noTab: false };
+      }
+    }
+
+    // Step 2: Optional Ctrl+F5 fallback ONLY when explicitly requested (Scan Now on unattached tab)
+    if (allowHardReload && tabPorts.size === 0 && chrome.tabs && chrome.tabs.reload) {
+      try {
+        await chrome.tabs.reload(target.id, { bypassCache: true });
+        const connectedAfterReload = await waitForPort(7000);
+        if (connectedAfterReload) {
+          lastError = '';
+          return { connected: true, reloaded: true, noTab: false };
+        }
+      } catch { /* ignore reload errors */ }
+    }
+
+    return { connected: tabPorts.size > 0, reloaded: false, noTab: false };
+  })();
+
+  if (!allowHardReload) {
+    attachInFlight = run.finally(() => { attachInFlight = null; });
+    return attachInFlight;
+  }
+  return run;
 }
 
 function sendWS(type, payload, reqId) {
@@ -281,9 +411,9 @@ function connectWS() {
         watchItems = sanitizeWatchItems(msg.payload?.items);
         pushWatchItemsToTabs(msg.payload?.resync !== false);
       } else if (cmd === 'refresh') {
-        requestScrape({ forceFetch: true, baselineOnly: Boolean(msg.payload?.baselineOnly) }, msg.reqId);
+        void requestScrape({ forceFetch: true, baselineOnly: Boolean(msg.payload?.baselineOnly) }, msg.reqId);
       } else if (cmd === 'sync_baseline') {
-        requestScrape({ forceFetch: Boolean(msg.payload?.forceFetch), baselineOnly: true }, msg.reqId);
+        void requestScrape({ forceFetch: Boolean(msg.payload?.forceFetch), baselineOnly: true }, msg.reqId);
       } else if (cmd === 'ping') {
         sendWS('bridge_pong', { ts: Date.now(), tabOpen: tabPorts.size > 0 }, msg.reqId);
       }
@@ -307,9 +437,14 @@ function connectWS() {
   };
 }
 
-function requestScrape(opts, reqId) {
+async function requestScrape(opts, reqId) {
+  if (tabPorts.size === 0) {
+    await ensureInventoryTabConnected({ allowHardReload: false });
+  }
+
   for (const port of Array.from(tabPorts)) {
     try {
+      if (port.sender?.tab?.id) void protectInventoryTab(port.sender.tab.id);
       port.postMessage({
         type: 'SCRAPE_NOW',
         forceFetch: Boolean(opts?.forceFetch),
@@ -336,6 +471,11 @@ function requestScrape(opts, reqId) {
 chrome.runtime.onConnect.addListener((port) => {
   if (port.name !== 'my-items-tab') return;
   tabPorts.add(port);
+  lastError = '';
+  if (port.sender?.tab?.id) {
+    void protectInventoryTab(port.sender.tab.id);
+  }
+  notifyPortWaiters();
 
   try {
     port.postMessage({
@@ -370,6 +510,22 @@ chrome.runtime.onConnect.addListener((port) => {
   });
 });
 
+// Auto-attach on SPA navigation to /account/inventory* (strictly scoped by host_permissions)
+if (chrome.tabs && chrome.tabs.onUpdated) {
+  chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+    const url = changeInfo.url || tab?.url || '';
+    if (!INVENTORY_URL_REGEX.test(url)) return;
+    void protectInventoryTab(tabId);
+    if ((changeInfo.status === 'complete' || changeInfo.url) && !hasPortForTab(tabId)) {
+      setTimeout(() => {
+        if (!hasPortForTab(tabId)) {
+          void injectContentScript(tabId);
+        }
+      }, 250);
+    }
+  });
+}
+
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (!msg) return;
 
@@ -378,6 +534,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       .then(async () => {
         await ensureAlarms(false);
         if (!wsConnected && cfg.token) connectWS();
+        if (tabPorts.size === 0) {
+          await ensureInventoryTabConnected({ allowHardReload: false });
+        }
         sendResponse({
           cfg,
           wsConnected,
@@ -410,6 +569,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         await ensureAlarms(true);
         disconnectWS();
         connectWS();
+        if (tabPorts.size === 0) {
+          void ensureInventoryTabConnected({ allowHardReload: false });
+        }
         sendResponse({ ok: true });
       })
       .catch(() => {
@@ -419,8 +581,36 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
 
   if (msg.type === 'FORCE_SCAN') {
-    const ok = requestScrape({ forceFetch: true, baselineOnly: false });
-    sendResponse({ ok });
+    (async () => {
+      // Safe mid-hunt path: tab already connected -> normal native refresh, NEVER hard-reload.
+      if (tabPorts.size > 0) {
+        const ok = await requestScrape({ forceFetch: true, baselineOnly: false });
+        sendResponse({ ok, reloaded: false });
+        return;
+      }
+
+      // Unattached tab (initial setup / SPA nav / frozen tab): try silent inject first,
+      // then fall back to hard reload (Ctrl+F5 equivalent) if still not connected.
+      const attach = await ensureInventoryTabConnected({ allowHardReload: true });
+      if (!attach.connected) {
+        const errMsg = 'Open https://account.entropiauniverse.com/account/inventory in a browser tab.';
+        lastError = errMsg;
+        sendWS('inventory_error', { code: 'NO_TAB', message: errMsg, ts: Date.now() });
+        sendResponse({ ok: false, reloaded: false });
+        return;
+      }
+
+      if (attach.reloaded) {
+        // Fresh hard reload triggers initial baseline lock in content.js automatically.
+        sendResponse({ ok: true, reloaded: true });
+        return;
+      }
+
+      const ok = await requestScrape({ forceFetch: true, baselineOnly: false });
+      sendResponse({ ok, reloaded: false });
+    })().catch(() => {
+      sendResponse({ ok: false, reloaded: false });
+    });
     return true;
   }
 
@@ -433,12 +623,20 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 chrome.alarms.onAlarm.addListener(async () => {
   await loadConfig();
   if (!wsConnected && cfg.token) connectWS();
+  const tabs = await findInventoryTabs();
+  for (const t of tabs) {
+    void protectInventoryTab(t.id);
+  }
+  if (tabPorts.size === 0 && tabs.length > 0) {
+    await ensureInventoryTabConnected({ allowHardReload: false });
+  }
 });
 
 async function initBridge(forceAlarms = false) {
   await loadConfig();
   await ensureAlarms(forceAlarms);
   connectWS();
+  await ensureInventoryTabConnected({ allowHardReload: false });
 }
 
 chrome.runtime.onInstalled.addListener(() => { void initBridge(true); });
